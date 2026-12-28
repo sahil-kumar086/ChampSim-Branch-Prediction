@@ -1,0 +1,525 @@
+#include "ooo_cpu.h"
+#include <stdint.h>
+#include <iostream>
+
+using namespace std;
+
+// ============================================================
+// TAGE-ALP: TAGE + Adaptive Loop Prediction
+// Legacy ChampSim implementation
+// ============================================================
+
+// ---------------- TAGE configuration ----------------
+
+#define TAGE_BASE_SIZE 4096
+#define TAGE_TABLE_SIZE 1024
+#define TAGE_NUM_TABLES 4
+#define TAGE_HISTORY_BITS 32
+
+static const int tage_history_length[TAGE_NUM_TABLES] = {
+    4, 8, 16, 32
+};
+
+#define TAGE_TAG_BITS 12
+#define TAGE_TAG_MASK ((1 << TAGE_TAG_BITS) - 1)
+
+// ---------------- Loop predictor configuration ----------------
+
+#define LOOP_TABLE_SIZE 1024
+#define LOOP_TAG_BITS 12
+#define LOOP_TAG_MASK ((1 << LOOP_TAG_BITS) - 1)
+
+// ---------------- Adaptive selector configuration ----------------
+
+#define SELECTOR_SIZE 1024
+
+// ============================================================
+// Data structures
+// ============================================================
+
+struct TageEntry {
+    int8_t counter;       // Signed prediction counter: -4 to +3
+    uint16_t tag;
+    uint8_t useful;
+    uint8_t valid;
+};
+
+struct LoopEntry {
+    uint64_t tag;
+    uint32_t trip_count;
+    uint32_t current_count;
+    uint8_t confidence;
+    uint8_t valid;
+};
+
+// ============================================================
+// Predictor tables
+// ============================================================
+
+static uint8_t tage_base[NUM_CPUS][TAGE_BASE_SIZE];
+
+static TageEntry tage_table[NUM_CPUS]
+                           [TAGE_NUM_TABLES]
+                           [TAGE_TABLE_SIZE];
+
+static uint64_t global_history[NUM_CPUS];
+
+static LoopEntry loop_table[NUM_CPUS][LOOP_TABLE_SIZE];
+
+static uint8_t loop_selector[NUM_CPUS][SELECTOR_SIZE];
+
+// Save prediction information until last_branch_result().
+// In this ChampSim version the update callback immediately
+// follows the prediction callback.
+static uint8_t saved_tage_prediction[NUM_CPUS];
+static uint8_t saved_loop_prediction[NUM_CPUS];
+static uint8_t saved_final_prediction[NUM_CPUS];
+static uint8_t saved_loop_valid[NUM_CPUS];
+static uint8_t saved_loop_selected[NUM_CPUS];
+static uint8_t saved_provider[NUM_CPUS];
+static uint16_t saved_provider_index[NUM_CPUS];
+static uint16_t saved_loop_index[NUM_CPUS];
+static uint16_t saved_selector_index[NUM_CPUS];
+
+// ============================================================
+// Hash functions
+// ============================================================
+
+static uint32_t tage_base_hash(uint64_t ip)
+{
+    return (uint32_t)(ip % TAGE_BASE_SIZE);
+}
+
+static uint32_t fold_history(uint64_t history, int length)
+{
+    uint32_t folded = 0;
+
+    for (int i = 0; i < length; i++) {
+        if ((history >> i) & 1ULL)
+            folded ^= (1U << (i % 16));
+    }
+
+    return folded;
+}
+
+static uint32_t tage_index(uint64_t ip, uint64_t history, int table)
+{
+    uint32_t folded =
+        fold_history(history, tage_history_length[table]);
+
+    return (uint32_t)((ip ^ folded ^ (ip >> 7)) %
+                      TAGE_TABLE_SIZE);
+}
+
+static uint16_t tage_tag(uint64_t ip, uint64_t history, int table)
+{
+    uint32_t folded =
+        fold_history(history, tage_history_length[table]);
+
+    return (uint16_t)((ip ^ (ip >> 11) ^ folded) &
+                      TAGE_TAG_MASK);
+}
+
+static uint32_t loop_hash(uint64_t ip)
+{
+    return (uint32_t)((ip >> 2) % LOOP_TABLE_SIZE);
+}
+
+static uint32_t selector_hash(uint64_t ip)
+{
+    return (uint32_t)((ip >> 2) % SELECTOR_SIZE);
+}
+
+// ============================================================
+// TAGE prediction
+// ============================================================
+
+static uint8_t tage_predict(uint32_t cpu, uint64_t ip)
+{
+    uint32_t base_index = tage_base_hash(ip);
+
+    uint8_t base_prediction =
+        (tage_base[cpu][base_index] >= 2) ? 1 : 0;
+
+    int provider = -1;
+    int alternate = -1;
+
+    uint32_t provider_index = 0;
+    uint32_t alternate_index = 0;
+
+    // Search from longest history to shortest history.
+    for (int t = TAGE_NUM_TABLES - 1; t >= 0; t--) {
+        uint32_t index =
+            tage_index(ip, global_history[cpu], t);
+
+        uint16_t tag =
+            tage_tag(ip, global_history[cpu], t);
+
+        if (tage_table[cpu][t][index].valid &&
+            tage_table[cpu][t][index].tag == tag) {
+
+            if (provider == -1) {
+                provider = t;
+                provider_index = index;
+            }
+            else if (alternate == -1) {
+                alternate = t;
+                alternate_index = index;
+            }
+        }
+    }
+
+    uint8_t prediction = base_prediction;
+
+    if (provider != -1) {
+        prediction =
+            (tage_table[cpu][provider][provider_index].counter >= 0)
+            ? 1 : 0;
+    }
+
+    // Save information for the update callback.
+    saved_provider[cpu] =
+        (provider == -1) ? 255 : (uint8_t)provider;
+
+    saved_provider_index[cpu] = (uint16_t)provider_index;
+
+    saved_tage_prediction[cpu] = prediction;
+
+    return prediction;
+}
+
+// ============================================================
+// Loop predictor
+// ============================================================
+
+static uint8_t loop_predict(uint32_t cpu, uint64_t ip)
+{
+    uint32_t index = loop_hash(ip);
+    uint64_t tag = ip;
+
+    LoopEntry &entry = loop_table[cpu][index];
+
+    saved_loop_index[cpu] = (uint16_t)index;
+
+    if (!entry.valid || entry.tag != tag ||
+        entry.confidence < 2 || entry.trip_count == 0) {
+
+        saved_loop_valid[cpu] = 0;
+        saved_loop_prediction[cpu] = 0;
+
+        return 0;
+    }
+
+    saved_loop_valid[cpu] = 1;
+
+    // Taken continues the loop.
+    // Not Taken exits the loop.
+    uint8_t prediction =
+        (entry.current_count < entry.trip_count) ? 1 : 0;
+
+    saved_loop_prediction[cpu] = prediction;
+
+    return prediction;
+}
+
+// ============================================================
+// Adaptive TAGE / Loop selector
+// ============================================================
+
+static uint8_t adaptive_predict(uint32_t cpu,
+                               uint64_t ip,
+                               uint8_t tage_prediction)
+{
+    uint8_t loop_prediction = loop_predict(cpu, ip);
+
+    uint32_t selector_index = selector_hash(ip);
+
+    saved_selector_index[cpu] = (uint16_t)selector_index;
+
+    uint8_t final_prediction = tage_prediction;
+    saved_loop_selected[cpu] = 0;
+
+    if (saved_loop_valid[cpu]) {
+
+        // Selector >= 2 means prefer the loop predictor.
+        if (loop_selector[cpu][selector_index] >= 2) {
+            final_prediction = loop_prediction;
+            saved_loop_selected[cpu] = 1;
+        }
+    }
+
+    saved_final_prediction[cpu] = final_prediction;
+
+    return final_prediction;
+}
+
+// ============================================================
+// TAGE update
+// ============================================================
+
+static void tage_update(uint32_t cpu, uint64_t ip, uint8_t taken)
+{
+    uint32_t base_index = tage_base_hash(ip);
+
+    uint8_t tage_prediction = saved_tage_prediction[cpu];
+
+    // Update base counter.
+    if (taken) {
+        if (tage_base[cpu][base_index] < 3)
+            tage_base[cpu][base_index]++;
+    }
+    else {
+        if (tage_base[cpu][base_index] > 0)
+            tage_base[cpu][base_index]--;
+    }
+
+    int provider = saved_provider[cpu];
+
+    if (provider != 255) {
+
+        uint32_t index = saved_provider_index[cpu];
+
+        TageEntry &entry =
+            tage_table[cpu][provider][index];
+
+        uint8_t provider_prediction =
+            (entry.counter >= 0) ? 1 : 0;
+
+        // Train provider counter.
+        if (taken) {
+            if (entry.counter < 3)
+                entry.counter++;
+        }
+        else {
+            if (entry.counter > -4)
+                entry.counter--;
+        }
+
+        // Train usefulness.
+        if (provider_prediction == taken) {
+            if (entry.useful < 3)
+                entry.useful++;
+        }
+        else {
+            if (entry.useful > 0)
+                entry.useful--;
+        }
+    }
+
+    // Allocate a new tagged entry when TAGE is wrong.
+    if (tage_prediction != taken) {
+
+        int start_table =
+            (provider == 255) ? 0 : provider + 1;
+
+        bool allocated = false;
+
+        for (int t = start_table;
+             t < TAGE_NUM_TABLES;
+             t++) {
+
+            uint32_t index =
+                tage_index(ip, global_history[cpu], t);
+
+            TageEntry &entry =
+                tage_table[cpu][t][index];
+
+            if (!entry.valid || entry.useful == 0) {
+
+                entry.valid = 1;
+
+                entry.tag =
+                    tage_tag(ip, global_history[cpu], t);
+
+                entry.counter = taken ? 0 : -1;
+                entry.useful = 0;
+
+                allocated = true;
+                break;
+            }
+        }
+
+        (void)allocated;
+    }
+
+}
+
+// ============================================================
+// Loop predictor update
+// ============================================================
+
+static void loop_update(uint32_t cpu,
+                        uint64_t ip,
+                        uint8_t taken)
+{
+    uint32_t index = saved_loop_index[cpu];
+
+    LoopEntry &entry = loop_table[cpu][index];
+
+    if (!entry.valid || entry.tag != ip) {
+
+        entry.valid = 1;
+        entry.tag = ip;
+        entry.trip_count = 0;
+        entry.current_count = 0;
+        entry.confidence = 0;
+    }
+
+    if (taken) {
+
+        if (entry.current_count < 1000000)
+            entry.current_count++;
+    }
+    else {
+
+        // A Not Taken outcome marks the end of the loop.
+        uint32_t observed_trip_count = entry.current_count;
+
+        if (observed_trip_count == entry.trip_count) {
+
+            if (entry.confidence < 3)
+                entry.confidence++;
+        }
+        else {
+
+            entry.confidence = 0;
+            entry.trip_count = observed_trip_count;
+        }
+
+        entry.current_count = 0;
+    }
+}
+
+// ============================================================
+// Adaptive selector update
+// ============================================================
+
+static void selector_update(uint32_t cpu, uint8_t taken)
+{
+    if (!saved_loop_valid[cpu])
+        return;
+
+    uint8_t tage_prediction = saved_tage_prediction[cpu];
+    uint8_t loop_prediction = saved_loop_prediction[cpu];
+
+    // Only train when the two predictors disagree.
+    if (tage_prediction == loop_prediction)
+        return;
+
+    uint32_t index = saved_selector_index[cpu];
+
+    if (loop_prediction == taken) {
+
+        if (loop_selector[cpu][index] < 3)
+            loop_selector[cpu][index]++;
+    }
+    else {
+
+        if (loop_selector[cpu][index] > 0)
+            loop_selector[cpu][index]--;
+    }
+}
+
+// ============================================================
+// ChampSim callbacks
+// ============================================================
+
+void O3_CPU::initialize_branch_predictor()
+{
+    cout << "CPU " << cpu
+         << " TAGE-ALP branch predictor"
+         << endl;
+
+    global_history[cpu] = 0;
+
+    for (int i = 0; i < TAGE_BASE_SIZE; i++)
+        tage_base[cpu][i] = 1;
+
+    for (int t = 0; t < TAGE_NUM_TABLES; t++) {
+
+        for (int i = 0; i < TAGE_TABLE_SIZE; i++) {
+
+            tage_table[cpu][t][i].counter = -1;
+            tage_table[cpu][t][i].tag = 0;
+            tage_table[cpu][t][i].useful = 0;
+            tage_table[cpu][t][i].valid = 0;
+        }
+    }
+
+    for (int i = 0; i < LOOP_TABLE_SIZE; i++) {
+
+        loop_table[cpu][i].tag = 0;
+        loop_table[cpu][i].trip_count = 0;
+        loop_table[cpu][i].current_count = 0;
+        loop_table[cpu][i].confidence = 0;
+        loop_table[cpu][i].valid = 0;
+    }
+
+    for (int i = 0; i < SELECTOR_SIZE; i++)
+        loop_selector[cpu][i] = 0;
+
+    saved_tage_prediction[cpu] = 0;
+    saved_loop_prediction[cpu] = 0;
+    saved_final_prediction[cpu] = 0;
+    saved_loop_valid[cpu] = 0;
+    saved_loop_selected[cpu] = 0;
+    saved_provider[cpu] = 255;
+    saved_provider_index[cpu] = 0;
+    saved_loop_index[cpu] = 0;
+    saved_selector_index[cpu] = 0;
+}
+
+uint8_t O3_CPU::predict_branch(uint64_t ip)
+{
+    uint8_t tage_prediction =
+        tage_predict(cpu, ip);
+
+    uint8_t final_prediction =
+        adaptive_predict(cpu, ip, tage_prediction);
+
+    return final_prediction;
+}
+
+void O3_CPU::last_branch_result(uint64_t ip, uint8_t taken)
+{
+      // Count TAGE-ALP hybrid predictor statistics
+    tage_alp_total_predictions++;
+
+    if (saved_tage_prediction[cpu] == taken)
+        tage_alp_tage_correct++;
+
+    if (saved_loop_valid[cpu]) {
+        tage_alp_loop_valid_predictions++;
+
+        if (saved_loop_prediction[cpu] == taken)
+            tage_alp_loop_correct++;
+    }
+
+    if (saved_loop_selected[cpu]) {
+        tage_alp_loop_selected++;
+
+        if (saved_final_prediction[cpu] == taken)
+            tage_alp_loop_selected_correct++;
+    }
+    else {
+        tage_alp_tage_selected++;
+
+        if (saved_final_prediction[cpu] == taken)
+            tage_alp_tage_selected_correct++;
+    }
+
+    if (saved_final_prediction[cpu] == taken)
+        tage_alp_hybrid_correct++;
+        
+        
+    tage_update(cpu, ip, taken);
+
+    selector_update(cpu, taken);
+
+    loop_update(cpu, ip, taken);
+
+    // Update global history after training.
+    global_history[cpu] <<= 1;
+    global_history[cpu] &= ((1ULL << TAGE_HISTORY_BITS) - 1);
+    global_history[cpu] |= (taken & 1);
+}
